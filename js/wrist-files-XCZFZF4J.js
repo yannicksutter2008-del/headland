@@ -74,7 +74,7 @@ read -r -p "Press Enter to close. "
 <p>Map data \xA9 OpenStreetMap contributors, Open Database License. Heights from Mapterhorn. Headland is not made or checked by Garmin.</p></html>
 `},"manifest.xml":{t:`<?xml version="1.0"?>
 <iq:manifest version="3" xmlns:iq="http://www.garmin.com/xml/connectiq">
-    <iq:application id="6f3b1c0a9d5e4b7f8a2c41d07e93b6a5" type="watch-app" name="@Strings.AppName" entry="HeadlandApp" launcherIcon="@Drawables.LauncherIcon" minApiLevel="3.3.0" version="2.0.0">
+    <iq:application id="6f3b1c0a9d5e4b7f8a2c41d07e93b6a5" type="watch-app" name="@Strings.AppName" entry="HeadlandApp" launcherIcon="@Drawables.LauncherIcon" minApiLevel="3.3.0" version="2.1.0">
         <iq:products>
             <iq:product id="fenix847mm"/>
         </iq:products>
@@ -109,6 +109,7 @@ import Toybox.WatchUi;
 
 class Guide {
     var line;
+    var trace = null;       // finds our place on the line
     var s = 0.0;            // metres along the line
     var off = null;         // metres beside the line, null before the first fix
     var px = null;          // our place in metres
@@ -119,6 +120,7 @@ class Guide {
     var lon = null;
     var heading = null;     // direction of travel, radians from north
     var height = null;
+    var joined = null;      // metres along the line where the walk met it, null before
     var lost = false;
     var arrived = false;
     var walking = false;    // START was pressed: only then the watch speaks up
@@ -127,9 +129,11 @@ class Guide {
     var noteUntil = 0;
     var factor = 1.0;       // our own pace against the plan
 
-    private var mSeg = 0;
-    private var mFar = 0;           // fixes in a row away from the line
-    private var mNear = 0;
+    private var mFrom;              // where this walk goes on, 0 for a new one
+    private var mRound;             // start and finish lie side by side
+    private var mArmed = false;     // on the route for a while: from now on 45 m beside it are too much
+    private var mOut = 0.0;         // seconds beside the route
+    private var mIn = 0;            // fixes in a row on it
     private var mWarnAt = 0;        // distance at the last alarm
     private var mWarnTime = 0;
     private var mCrux = -1;         // last hard section that was announced
@@ -142,11 +146,38 @@ class Guide {
 
     const LIMIT = 45;       // metres beside the line that still count as on it
     const TELL = 60;        // metres before a turn
+    const LATE = 8;         // seconds beside the line before the alarm
 
     function initialize(l, at) {
         line = l;
+        mFrom = at;
+        var dx = l.x[0] - l.x[l.n - 1];
+        var dy = l.y[0] - l.y[l.n - 1];
+        mRound = dx * dx + dy * dy < 14400;
+        enter(at);
+    }
+
+    // a walk begins, or goes on after some metres
+    function enter(at) {
+        trace = new Trace(line, at);
         s = at.toFloat();
-        mSeg = l.indexAt(s);
+        joined = null;
+        lost = false;
+        arrived = false;
+        mArmed = at > 0;
+        mOut = 0.0;
+        mIn = 0;
+        mCrux = -1;
+        mTold = at > 0 ? s : -1.0;
+        mPlace = -1.0;
+        mMoved = 0.0;
+        mPlan0 = null;
+    }
+
+    // START: what the satellites said on the way to the start does not count
+    function begin() {
+        enter(mFrom);
+        walking = true;
     }
 
     function fix(info) {
@@ -154,76 +185,38 @@ class Guide {
         var p = info.position.toDegrees();
         var a = Activity.getActivityInfo();
         if (a != null && a.altitude != null) { height = a.altitude; } else if (info.altitude != null) { height = info.altitude; }
-        move(p[0], p[1], info.heading, info.speed, info.accuracy >= Position.QUALITY_USABLE, System.getTimer());
+        move(p[0], p[1], info.heading, info.speed, info.accuracy >= Position.QUALITY_GOOD ? 6 : (info.accuracy >= Position.QUALITY_USABLE ? 15 : 40), System.getTimer());
     }
 
-    // separate from fix(), so that it can be tested without a satellite
-    function move(la, lo, head, speed, good, now) {
+    // separate from fix(), so that it can be tested without a satellite. acc: metres
+    function move(la, lo, head, speed, acc, now) {
         lat = la;
         lon = lo;
-        px = line.east(lo);
-        py = line.north(la);
-        var moving = speed != null && speed > 0.4;
+        var moving = speed == null || speed > 0.3;
         heading = moving ? head : null;
-        var first = off == null;
-        if (first || lost) { search(0, line.n - 2, false); } else { search(back(150.0), ahead(700.0), true); }
-        if (first && off > 400) { s = 0.0; mSeg = 0; }
-        if (mLast != null && moving && !lost && now - mLast < 15000) { mMoved += (now - mLast) / 1000.0; }
+        var dt = mLast == null ? 0.0 : (now - mLast) / 1000.0;
         mLast = now;
+        trace.add(line.east(lo), line.north(la), acc, now, speed, heading);
+        px = trace.px;
+        py = trace.py;
+        if (trace.off == null) { return; }      // the first search is still on its way
+        s = trace.s;
+        off = trace.off;
+        nx = line.between(line.x, s);
+        ny = line.between(line.y, s);
         if (!walking) { return; }
-        if (!lost && off < LIMIT) { learn(); }
-        if (good) { judge(now); }
+        if (dt < 30 && !lost && moving) { mMoved += dt; }
+        if (joined == null) {
+            if (off > 40) { return; }           // not on the way yet: nobody has left it
+            joined = s;
+        }
+        var limit = acc * 1.5;
+        if (limit < LIMIT) { limit = LIMIT; }
+        if (!lost && off < limit) { learn(); }
+        judge(now, dt, limit, moving);
         if (now - mSaved > 60000 && !lost && off < LIMIT) {
             mSaved = now;
             remember(s);
-        }
-    }
-
-    private function back(d) {
-        var i = mSeg;
-        while (i > 0 && line.s[i] > s - d) { i--; }
-        return i;
-    }
-    private function ahead(d) {
-        var i = mSeg;
-        while (i < line.n - 2 && line.s[i + 1] < s + d) { i++; }
-        return i;
-    }
-
-    // nearest place on the line between two pieces; on a way that is walked twice the direction decides
-    private function search(a, b, near) {
-        var best = 1.0e12;
-        var X = line.x;
-        var Y = line.y;
-        var S = line.s;
-        var was = s;
-        var hs = heading == null ? 0.0 : Math.sin(heading);
-        var hc = heading == null ? 0.0 : Math.cos(heading);
-        for (var i = a; i <= b; i++) {
-            var ax = X[i];
-            var ay = Y[i];
-            var dx = X[i + 1] - ax;
-            var dy = Y[i + 1] - ay;
-            var l2 = dx * dx + dy * dy;
-            var t = l2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / l2 : 0.0;
-            if (t < 0) { t = 0.0; } else if (t > 1) { t = 1.0; }
-            var qx = ax + dx * t;
-            var qy = ay + dy * t;
-            var ex = px - qx;
-            var ey = py - qy;
-            var d = Math.sqrt(ex * ex + ey * ey);
-            var c = d;
-            var at = S[i] + (S[i + 1] - S[i]) * t;
-            if (dx * hs + dy * hc < 0) { c += 14; }
-            if (near) { var j = at - was; c += (j < 0 ? -j : j) * 0.012; }
-            if (c < best) {
-                best = c;
-                off = d;
-                nx = qx;
-                ny = qy;
-                mSeg = i;
-                s = at;
-            }
         }
     }
 
@@ -239,14 +232,17 @@ class Guide {
         factor = f;
     }
 
-    private function judge(now) {
-        if (off > LIMIT) { mFar++; mNear = 0; } else { mNear++; mFar = 0; }
-        if (!lost && mFar >= 5 && s + off > 60) {
+    private function judge(now, dt, limit, moving) {
+        var on = s - joined;
+        if ((on > 50 || on < -50) && off < 25) { mArmed = true; }
+        // around the start people look for the path: twice the room
+        if (off > (mArmed ? limit : limit * 2)) { mOut += dt > 30 ? 30 : dt; mIn = 0; } else { mIn++; mOut = 0.0; }
+        if (!lost && mOut >= LATE && moving) {
             lost = true;
             mWarnAt = off;
             mWarnTime = now;
             alarm("Off the route", true);
-        } else if (lost && mNear >= 2) {
+        } else if (lost && mIn >= 3) {
             lost = false;
             alarm("Back on the route", false);
         } else if (lost && (off > mWarnAt * 2 && off > mWarnAt + 60 || now - mWarnTime > 180000)) {
@@ -254,7 +250,13 @@ class Guide {
             mWarnTime = now;
             alarm("Still off the route", true);
         }
-        if (lost) { return; }
+        if (lost || off > limit) { return; }
+        // came to the start along the last part of a round tour
+        if (mRound && !arrived && togo() < 60 && joined > line.length() * 0.4 && on < line.length() * 0.5) {
+            enter(0);
+            alarm("The tour starts here", false);
+            return;
+        }
         if (!arrived && togo() < 40 && s > line.length() * 0.5) {
             arrived = true;
             alarm("You are there", false);
@@ -284,10 +286,12 @@ class Guide {
         }
     }
 
-    // the next fork: [metres to it, angle, its place], or null
+    // the next fork: [metres to it, angle, its place, angle of the one that follows at once or null], or null
     function turn() {
         var v = line.turns;
-        for (var i = 0; i < v.size(); i++) { if (v[i][0] > s - 6) { return [v[i][0] - s, v[i][1], v[i][0]]; } }
+        for (var i = 0; i < v.size(); i++) {
+            if (v[i][0] > s - 6) { return [v[i][0] - s, v[i][1], v[i][0], i + 1 < v.size() && v[i + 1][0] - v[i][0] < TELL ? v[i + 1][1] : null]; }
+        }
         return null;
     }
 
@@ -546,15 +550,15 @@ function drawTurn(dc, x, y, r, deg) {
     dc.fillPolygon([[x + s * r * 1.12, y - c * r * 1.12], [ex + c * k, ey + s * k], [ex - c * k, ey - s * k]]);
 }
 
-// the band on top when there is something to say: off the route, a message, a turn
+// the band on top when there is something to say: not on the route yet, beside it, a message, a turn
 function drawNote(dc) {
     var w = dc.getWidth();
     var h = dc.getHeight();
     var g = gGuide;
     if (!g.walking) { return false; }
     var t = g.message();
-    if (g.lost) {
-        dc.setColor(RED, Graphics.COLOR_TRANSPARENT);
+    if (g.lost || t == null && g.joined == null && g.off != null && g.off > 40) {
+        dc.setColor(g.lost ? RED : BLUE, Graphics.COLOR_TRANSPARENT);
         dc.fillRectangle(0, 0, w, h * 0.3);
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
         drawArrow(dc, w * 0.5, h * 0.105, h * 0.058, g.way() - (g.heading == null ? 0 : g.heading));
@@ -573,8 +577,10 @@ function drawNote(dc) {
     dc.setColor(BLUE, Graphics.COLOR_TRANSPARENT);
     dc.fillRectangle(0, 0, w, h * 0.27);
     dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-    drawTurn(dc, w * 0.38, h * 0.155, h * 0.068, v[1]);
-    dc.drawText(w * 0.6, h * 0.16, Graphics.FONT_MEDIUM, v[0] < 12 ? "now" : kmText(v[0]), CENTER);
+    var two = v[3] != null;         // another turn follows at once
+    if (two) { drawTurn(dc, w * 0.74, h * 0.165, h * 0.046, v[3]); }
+    drawTurn(dc, w * (two ? 0.28 : 0.38), h * 0.155, h * 0.068, v[1]);
+    dc.drawText(w * (two ? 0.51 : 0.6), h * 0.16, Graphics.FONT_MEDIUM, v[0] < 12 ? "now" : kmText(v[0]), CENTER);
     return true;
 }
 
@@ -820,7 +826,7 @@ function turnPage(k, by) {
 }
 
 function begin(record) {
-    gGuide.walking = true;
+    gGuide.begin();
     if (record) { gRec.start(); }
     showPage(MAP, true);
 }
@@ -866,7 +872,7 @@ class RoutePage extends WatchUi.MapView {
         drawFit(dc, h * 0.12, Graphics.FONT_XTINY, gTour.days.size() > 1 ? (gDay + 1) + "  " + day[0] : gTour.name);
         drawFit(dc, h * 0.195, Graphics.FONT_XTINY, kmText(l.length()) + "  " + hoursText(l.minutes()) + "  " + l.climbAfter(0).toNumber() + " m up");
         var d = gGuide.toStart();
-        var near = d != null && (d < 150 || gGuide.off < 60);
+        var near = d != null && (d < 150 || gGuide.off != null && gGuide.off < 60);
         dc.setColor(near ? 0x55FFAA : GREY, Graphics.COLOR_TRANSPARENT);
         drawFit(dc, h * 0.775, Graphics.FONT_XTINY, d == null ? "Waiting for GPS" : (near ? "GPS ready" : "Start " + kmText(d) + " away"));
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
@@ -934,8 +940,9 @@ class MapPage extends WatchUi.MapTrackView {
         var g = gGuide;
         var l = gLine;
         var i = l.indexAt(g.s);
-        var x = g.px == null || g.off > 20000 ? l.x[i] : g.px;
-        var y = g.px == null || g.off > 20000 ? l.y[i] : g.py;
+        var far = g.px == null || g.off == null || g.off > 20000;
+        var x = far ? l.x[i] : g.px;
+        var y = far ? l.y[i] : g.py;
         setMapVisibleArea(l.place(x - mSpan, y + mSpan), l.place(x + mSpan, y - mSpan));
     }
 
@@ -1674,6 +1681,328 @@ class Signal {
             }
             if (v && (Attention has :backlight)) { Attention.backlight(true); }
         } catch (e) { lit = v; }
+    }
+}
+`},"source/Trace.mc":{t:`// Where on the line. Satellites are some metres off, drift for minutes and sometimes jump. Many tours use the same path
+// twice, and start and finish lie side by side. So the place is calmed first, and every near place on the line stays in
+// the race: the one that fits the walk so far leads. The phone follows the same rules.
+import Toybox.Lang;
+import Toybox.Math;
+
+class Trace {
+    var s;                          // metres along the line
+    var off = null;                 // metres beside it, null before the first search is done
+    var px = null;                  // our calm place in metres, as in Line
+    var py = null;
+
+    private var mLine;
+    private var mAt;                // metres already walked, 0 for a new walk
+    private var mRace = [];         // [[metres along, metres beside, piece, cost], ...]
+    private var mSeg = 0;           // the piece we are on
+    private var mAny = 0.0;         // metres to the nearest part of the line
+    private var mHome = true;       // the walk has not begun yet
+    private var mSure = 9;          // decisions since the last gap
+    private var mT = null;          // time of the last place
+    private var mOdd = 0.0;         // seconds since the place has jumped
+    private var mAge = 0.0;         // seconds of calm
+    private var mSharp = 999.0;     // the best accuracy so far
+    private var mMx = 0.0;          // place and time of the last decision
+    private var mMy = 0.0;
+    private var mMt = 0;
+    private var mLeast = 1.0e9;     // the nearest part of the line in this search
+    private var mScan = null;       // a search on its way: [piece, falling, lowest, highest, metres along, its piece, found, x, y, accuracy, time]
+
+    const NEAR = 60;                // metres around us in which the line is a candidate
+    const WAVE = 12;                // metres the line must go away between two candidates
+    const JUMP = 9;                 // cost of a jump along the line
+    const STEP = 10;                // metres between two decisions
+    const HOME = 80;                // metres around the start where a walk begins
+    const SLICE = 230;              // pieces of the line in one go: a watch must not think for long
+
+    function initialize(line, at) {
+        mLine = line;
+        mAt = at;
+        s = at.toFloat();
+        mSeg = line.indexAt(s);
+    }
+
+    // x, y, acc: metres; now: ms; v: metres a second or null; dir: radians from north or null
+    function add(x, y, acc, now, v, dir) {
+        if (mT != null && now - mT > 30000) { mSure = 0; mScan = null; }
+        calm(x, y, acc, now, v, dir);
+        if (!mHome) { follow(); }
+        if (mScan == null) {
+            var dx = px - mMx;
+            var dy = py - mMy;
+            var m = Math.sqrt(dx * dx + dy * dy);
+            if (mHome || m >= STEP || off > 25 && now - mMt > 3000 && m > 4) {
+                mScan = [0, true, 1.0e9, 0.0, 0.0, 0, [], px, py, acc, now];
+                mLeast = 1.0e9;
+            }
+        }
+        if (mScan != null) { look(); }
+    }
+
+    private function fresh(x, y) {
+        px = x;
+        py = y;
+        mOdd = 0.0;
+        mAge = 0.0;
+    }
+
+    private function calm(x, y, acc, now, v, dir) {
+        var dt = mT == null ? 0.0 : (now - mT) / 1000.0;
+        var sharper = acc < mSharp / 2;
+        mT = now;
+        if (acc < mSharp) { mSharp = acc; }
+        var d = px == null ? 0.0 : Math.sqrt((x - px) * (x - px) + (y - py) * (y - py));
+        if (px == null || dt > 30 || dt <= 0 || v != null && v > 3 || sharper || d > 200 + 2 * acc) { fresh(x, y); return; }
+        mAge += dt;
+        var slow = acc * 1.2;
+        if (slow < 6) { slow = 6.0; }
+        if (slow > 40) { slow = 40.0; }
+        if (v != null && v < 0.25) {
+            slow = 60.0;
+        } else if (v != null && dir != null) {
+            px += v * dt * Math.sin(dir);
+            py += v * dt * Math.cos(dir);
+            d = Math.sqrt((x - px) * (x - px) + (y - py) * (y - py));
+        }
+        // a jump is an echo from a wall, unless it stays
+        if (mAge > 40 && d > 15 + 1.5 * acc) {
+            mOdd += dt;
+            if (mOdd > 40) { fresh(x, y); return; }
+            slow = slow * 4;
+        } else {
+            mOdd = 0.0;
+        }
+        var k = dt / (slow + dt);
+        px += (x - px) * k;
+        py += (y - py) * k;
+    }
+
+    // between two decisions: on along the line
+    private function follow() {
+        var X = mLine.x;
+        var Y = mLine.y;
+        var S = mLine.s;
+        var a = mSeg;
+        var b = mSeg;
+        var was = s;
+        while (a > 0 && S[a] > was - 60) { a--; }
+        while (b < mLine.n - 2 && S[b + 1] < was + 90) { b++; }
+        var best = 1.0e9;
+        for (var i = a; i <= b; i++) {
+            var ax = X[i];
+            var ay = Y[i];
+            var dx = X[i + 1] - ax;
+            var dy = Y[i + 1] - ay;
+            var l2 = dx * dx + dy * dy;
+            var t = l2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / l2 : 0.0;
+            if (t < 0) { t = 0.0; } else if (t > 1) { t = 1.0; }
+            var ex = px - ax - dx * t;
+            var ey = py - ay - dy * t;
+            var d = Math.sqrt(ex * ex + ey * ey);
+            var at = S[i] + (S[i + 1] - S[i]) * t;
+            var c = d + (at < was ? was - at : at - was) * 0.1;
+            if (c < best) {
+                best = c;
+                s = at;
+                off = d;
+                mSeg = i;
+            }
+        }
+        if (off < 25) { mAny = off; }
+        if (mAny < off) { off = mAny; }
+    }
+
+    // goes on with the search: every place of the line that is nearer than what lies before and after it
+    private function look() {
+        var X = mLine.x;
+        var Y = mLine.y;
+        var S = mLine.s;
+        var q = mScan;
+        var i = q[0];
+        var fall = q[1];
+        var lo = q[2];
+        var hi = q[3];
+        var at = q[4];
+        var seg = q[5];
+        var x = q[7];
+        var y = q[8];
+        var last = mLine.n - 1;
+        var end = i + SLICE;
+        if (end > last) { end = last; }
+        var bx = X[i];
+        var by = Y[i];
+        while (i < end) {
+            var ax = bx;
+            var ay = by;
+            bx = X[i + 1];
+            by = Y[i + 1];
+            var dx = bx - ax;
+            var dy = by - ay;
+            var l2 = dx * dx + dy * dy;
+            var t = l2 > 0 ? ((x - ax) * dx + (y - ay) * dy) / l2 : 0.0;
+            if (t < 0) { t = 0.0; } else if (t > 1) { t = 1.0; }
+            var ex = x - ax - dx * t;
+            var ey = y - ay - dy * t;
+            // first the nearest place of the piece, then its end
+            for (var k = 0; k < 2; k++) {
+                if (k == 1) { ex = x - bx; ey = y - by; t = 1.0; }
+                var d = Math.sqrt(ex * ex + ey * ey);
+                if (fall) {
+                    if (d < lo) {
+                        lo = d;
+                        at = S[i] + (S[i + 1] - S[i]) * t;
+                        seg = i;
+                    } else if (d > lo + WAVE) {
+                        found(q, at, lo, seg);
+                        fall = false;
+                        hi = d;
+                    }
+                } else if (d > hi) {
+                    hi = d;
+                } else if (d < hi - WAVE) {
+                    fall = true;
+                    lo = d;
+                    at = S[i] + (S[i + 1] - S[i]) * t;
+                    seg = i;
+                }
+            }
+            i++;
+        }
+        if (end < last) {
+            mScan = [i, fall, lo, hi, at, seg, q[6], x, y, q[9], q[10]];
+            return;
+        }
+        if (fall) { found(q, at, lo, seg); }
+        mScan = null;
+        if (mHome) { begin(q); } else { decide(q); }
+    }
+
+    // at most twelve candidates; before the walk has begun the start comes first, afterwards only what is near counts
+    private function found(q, at, d, seg) {
+        var c = 0.0;
+        if (d < mLeast) { mLeast = d; }
+        if (mHome) {
+            c = (at < mAt ? mAt - at : at - mAt) / 60.0;
+            if (c > 12) { c = 12.0; }
+            var e = here(q) ? d * d / 900.0 : d * d / 450.0;
+            var most = here(q) ? 6 : 20;
+            c += e > most ? most : e;
+        } else if (d > NEAR + (q[9] > 15 ? q[9] : 0)) {
+            return;
+        }
+        var L = q[6];
+        if (L.size() < 12) { L.add([at, d, seg, c]); return; }
+        var w = 0;
+        for (var i = 1; i < 12; i++) { if (L[i][3] + L[i][1] * 0.01 > L[w][3] + L[w][1] * 0.01) { w = i; } }
+        if (c + d * 0.01 < L[w][3] + L[w][1] * 0.01) { L[w] = [at, d, seg, c]; }
+    }
+
+    // whoever stands at the start wants to begin, even when the last metres of the tour are nearer
+    private function here(q) {
+        if (mAt > 0) { return false; }
+        var dx = q[7] - mLine.x[0];
+        var dy = q[8] - mLine.y[0];
+        return dx * dx + dy * dy < HOME * HOME;
+    }
+
+    private function begin(q) {
+        var L = q[6];
+        mAny = mLeast;
+        settle(L);
+        mHome = here(q) || mAny > 40;
+        mark(q);
+        lead(true);
+    }
+
+    private function mark(q) {
+        mMx = q[7];
+        mMy = q[8];
+        mMt = q[10];
+    }
+
+    // the best costs nothing, and who is far behind leaves the race
+    private function settle(L) {
+        var min = 1.0e9;
+        for (var i = 0; i < L.size(); i++) { if (L[i][3] < min) { min = L[i][3]; } }
+        mRace = [];
+        for (var i = 0; i < L.size(); i++) {
+            L[i][3] -= min;
+            if (L[i][3] < JUMP + 1) { mRace.add(L[i]); }
+        }
+    }
+
+    private function decide(q) {
+        var L = q[6];
+        mAny = mLeast;
+        if (L.size() == 0) { return; }      // nowhere near the line: remember where that began
+        var acc = q[9];
+        var ux = q[7] - mMx;
+        var uy = q[8] - mMy;
+        var m = Math.sqrt(ux * ux + uy * uy);
+        var dt = (q[10] - mMt) / 1000.0;
+        if (m > 0) { ux = ux / m; uy = uy / m; }
+        // so far we can have come along the line
+        var lo = m * 0.5 < m - 12 ? m * 0.5 : m - 12;
+        var hi = m * 1.8;
+        if (dt > 30 && dt * 1.6 > hi) { hi = dt * 1.6; }
+        hi += 15;
+        var two = 2 * (acc > 10 ? acc * acc : 100.0);
+        for (var i = 0; i < L.size(); i++) {
+            var c = L[i];
+            var b = 1.0e9;
+            for (var j = 0; j < mRace.size(); j++) {
+                var d = c[0] - mRace[j][0];
+                var w = d < lo ? (lo - d) / 35.0 : (d > hi ? (d - hi) / 60.0 : 0.0);
+                if (w > JUMP) { w = JUMP; }
+                w += mRace[j][3];
+                if (w < b) { b = w; }
+            }
+            var e = c[1] * c[1] / two;
+            if (e > 4.5) { e = 4.5; }
+            var fit = along(c[0], c[2], ux, uy);
+            c[3] = b + 0.35 * e + (fit < 0.5 ? (0.5 - fit) * 0.8 : 0.0);
+        }
+        mSure++;
+        settle(L);
+        mark(q);
+        lead(false);
+    }
+
+    // how well a direction fits the line around a place: 1 the same way, -1 against it
+    private function along(at, i, ux, uy) {
+        var S = mLine.s;
+        var a = i;
+        var b = i + 1;
+        while (a > 0 && S[a] > at - 8) { a--; }
+        while (b < mLine.n - 1 && S[b] < at + 8) { b++; }
+        var dx = mLine.x[b] - mLine.x[a];
+        var dy = mLine.y[b] - mLine.y[a];
+        var l = Math.sqrt(dx * dx + dy * dy);
+        return l > 0 ? (dx * ux + dy * uy) / l : 0.0;
+    }
+
+    private function lead(now) {
+        var best = null;
+        var mine = null;
+        var away = 1.0e9;
+        for (var i = 0; i < mRace.size(); i++) {
+            var c = mRace[i];
+            var d = c[0] < s ? s - c[0] : c[0] - s;
+            if (best == null || c[3] < best[3]) { best = c; }
+            if (d < away) { away = d; mine = c; }
+        }
+        if (best == null) { return; }
+        var by = mSure * 0.4;
+        if (by > 2) { by = 2.0; }
+        if (now || away > 80 || best[3] < mine[3] - by) {
+            s = best[0];
+            off = best[1];
+            mSeg = best[2];
+        }
     }
 }
 `}};export{n as FILES};
