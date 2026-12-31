@@ -74,7 +74,7 @@ read -r -p "Press Enter to close. "
 <p>Map data \xA9 OpenStreetMap contributors, Open Database License. Heights from Mapterhorn. Headland is not made or checked by Garmin.</p></html>
 `},"manifest.xml":{t:`<?xml version="1.0"?>
 <iq:manifest version="3" xmlns:iq="http://www.garmin.com/xml/connectiq">
-    <iq:application id="6f3b1c0a9d5e4b7f8a2c41d07e93b6a5" type="watch-app" name="@Strings.AppName" entry="HeadlandApp" launcherIcon="@Drawables.LauncherIcon" minApiLevel="3.3.0" version="2.1.0">
+    <iq:application id="6f3b1c0a9d5e4b7f8a2c41d07e93b6a5" type="watch-app" name="@Strings.AppName" entry="HeadlandApp" launcherIcon="@Drawables.LauncherIcon" minApiLevel="3.3.0" version="2.1.1">
         <iq:products>
             <iq:product id="fenix847mm"/>
         </iq:products>
@@ -105,6 +105,7 @@ import Toybox.Lang;
 import Toybox.Math;
 import Toybox.Position;
 import Toybox.System;
+import Toybox.Timer;
 import Toybox.WatchUi;
 
 class Guide {
@@ -142,7 +143,11 @@ class Guide {
     private var mSaved = 0;
     private var mMoved = 0.0;       // seconds in motion since the first fix on the line
     private var mPlan0 = null;      // planned minutes at that place
-    private var mLast = null;
+    private var mLast = null;       // when the satellites last said where we are
+    private var mPulse = null;
+    private var mDumbAt = null;     // when the watch last told that they are silent
+
+    const DUMB = 25;        // seconds without a place before the page says so
 
     const LIMIT = 45;       // metres beside the line that still count as on it
     const TELL = 60;        // metres before a turn
@@ -178,6 +183,32 @@ class Guide {
     function begin() {
         enter(mFrom);
         walking = true;
+        if (mPulse == null) {
+            mPulse = new Timer.Timer();
+            mPulse.start(method(:pulse), 5000, true);
+        }
+    }
+
+    // Without satellites nobody calls this app, so every few seconds the page is drawn anyway. One short buzz says that they are gone.
+    function pulse() {
+        if (over) {
+            mPulse.stop();
+            mPulse = null;
+            return;
+        }
+        var now = System.getTimer();
+        if (quiet() != null && (mDumbAt == null || now - mDumbAt > 600000)) {
+            mDumbAt = now;
+            buzz(false);
+        }
+        WatchUi.requestUpdate();
+    }
+
+    // seconds since the last place, or null while the satellites are there
+    function quiet() {
+        if (mLast == null) { return null; }
+        var t = (System.getTimer() - mLast) / 1000;
+        return t > DUMB ? t : null;
     }
 
     function fix(info) {
@@ -550,12 +581,20 @@ function drawTurn(dc, x, y, r, deg) {
     dc.fillPolygon([[x + s * r * 1.12, y - c * r * 1.12], [ex + c * k, ey + s * k], [ex - c * k, ey - s * k]]);
 }
 
-// the band on top when there is something to say: not on the route yet, beside it, a message, a turn
+// the band on top when there is something to say: no satellites, not on the route yet, beside it, a message, a turn
 function drawNote(dc) {
     var w = dc.getWidth();
     var h = dc.getHeight();
     var g = gGuide;
     if (!g.walking) { return false; }
+    var q = g.quiet();
+    if (q != null) {                // the last place is old: no turn and no arrow until there is a new one
+        dc.setColor(DARK, Graphics.COLOR_TRANSPARENT);
+        dc.fillRectangle(0, 0, w, h * 0.24);
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        drawFit(dc, h * 0.155, Graphics.FONT_TINY, "No GPS for " + (q < 90 ? q + " s" : (q / 60) + " min"));
+        return true;
+    }
     var t = g.message();
     if (g.lost || t == null && g.joined == null && g.off != null && g.off > 40) {
         dc.setColor(g.lost ? RED : BLUE, Graphics.COLOR_TRANSPARENT);
