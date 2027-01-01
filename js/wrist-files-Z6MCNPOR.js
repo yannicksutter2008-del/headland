@@ -82,7 +82,7 @@ read -r -p "Press Enter to close. "
 <p>Map data \xA9 OpenStreetMap contributors, Open Database License. Heights from Mapterhorn. Headland is not made or checked by Garmin.</p></html>
 `},"manifest.xml":{t:`<?xml version="1.0"?>
 <iq:manifest version="3" xmlns:iq="http://www.garmin.com/xml/connectiq">
-    <iq:application id="6f3b1c0a9d5e4b7f8a2c41d07e93b6a5" type="watch-app" name="@Strings.AppName" entry="HeadlandApp" launcherIcon="@Drawables.LauncherIcon" minApiLevel="3.3.0" version="2.2.1">
+    <iq:application id="6f3b1c0a9d5e4b7f8a2c41d07e93b6a5" type="watch-app" name="@Strings.AppName" entry="HeadlandApp" launcherIcon="@Drawables.LauncherIcon" minApiLevel="3.3.0" version="2.2.2">
         <iq:products>
             <iq:product id="fenix847mm"/>
         </iq:products>
@@ -224,6 +224,7 @@ class Voice {
 </resources>
 `},"resources/strings/strings.xml":{t:`<strings>
     <string id="AppName">Headland</string>
+    <string id="Version">2.2.2</string>
     <string id="RouteTitle">Route code</string>
     <string id="RoutePrompt">Paste the code that Headland copied for you</string>
 </strings>
@@ -1050,6 +1051,7 @@ function startMenu() {
     var mine = routes().size();
     menu.addItem(new WatchUi.MenuItem("My routes", mine == 0 ? "From your phone" : (mine == 1 ? "1 route" : mine + " routes"), "mine", {}));
     if (gVoice.can()) { menu.addItem(voiceItem()); }
+    menu.addItem(new WatchUi.MenuItem("Version " + WatchUi.loadResource(Rez.Strings.Version), tours(all) + " on the watch", :version, {}));      // so that everybody can see whether an update has arrived
     return [menu, new StartDelegate(index)];
 }
 
@@ -1077,6 +1079,7 @@ class StartDelegate extends WatchUi.Menu2InputDelegate {
         var id = item.getId();
         var m;
         if (id == :voice) { gVoice.turn(item.isEnabled()); return; }
+        if (id == :version) { return; }
         if (id instanceof Lang.Number) {
             m = areaMenu(mIndex, id);
         } else if (id.equals("last")) {
