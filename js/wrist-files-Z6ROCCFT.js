@@ -2799,11 +2799,42 @@ function inbox() {
     }
 }
 
+// number and name when a route is one day of a longer tour, such as "3 Tour du Mont Blanc"
+function dayName(name) {
+    var i = name.find(" ");
+    if (i == null || i > 2) { return null; }
+    var n = name.substring(0, i).toNumber();
+    return n == null || n < 1 ? null : [n, name.substring(i + 1, name.length())];
+}
+
+// the routes for a menu: the newest first, but the days of one tour in their order
+function shelf() {
+    var list = routes();
+    var out = [];
+    for (var i = list.size() - 1; i >= 0; i--) {
+        var d = dayName(list[i][1]);
+        var at = out.size();
+        for (var k = 0; d != null && k < out.size(); k++) {
+            var o = dayName(out[k][1]);
+            if (o != null && o[1].equals(d[1])) {
+                if (o[0] > d[0]) { at = k; break; }
+                at = k + 1;
+            }
+        }
+        var next = [];
+        for (var k = 0; k < at; k++) { next.add(out[k]); }
+        next.add(list[i]);
+        for (var k = at; k < out.size(); k++) { next.add(out[k]); }
+        out = next;
+    }
+    return out;
+}
+
 /* ---------- the menu ---------- */
 function routeMenu() {
     var menu = new WatchUi.Menu2({:title => "My routes"});
-    var list = routes();
-    for (var i = list.size() - 1; i >= 0; i--) {
+    var list = shelf();
+    for (var i = 0; i < list.size(); i++) {
         var e = list[i];
         menu.addItem(new WatchUi.MenuItem(e[1], kmText(e[2]) + "  " + hoursText(e[4]) + " h" + (e[5] > 0 ? "  T" + e[5] : ""), e[0], {}));
     }
@@ -2824,8 +2855,8 @@ class RouteDelegate extends WatchUi.Menu2InputDelegate {
             new Fetcher().list();
         } else if (id == :remove) {
             var menu = new WatchUi.Menu2({:title => "Remove"});
-            var list = routes();
-            for (var i = list.size() - 1; i >= 0; i--) { menu.addItem(new WatchUi.MenuItem(list[i][1], kmText(list[i][2]), list[i][0], {})); }
+            var list = shelf();
+            for (var i = 0; i < list.size(); i++) { menu.addItem(new WatchUi.MenuItem(list[i][1], kmText(list[i][2]), list[i][0], {})); }
             WatchUi.pushView(menu, new RemoveDelegate(), WatchUi.SLIDE_LEFT);
         } else {
             openTour(id);
