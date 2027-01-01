@@ -82,7 +82,7 @@ read -r -p "Press Enter to close. "
 <p>Map data \xA9 OpenStreetMap contributors, Open Database License. Heights from Mapterhorn. Headland is not made or checked by Garmin.</p></html>
 `},"manifest.xml":{t:`<?xml version="1.0"?>
 <iq:manifest version="3" xmlns:iq="http://www.garmin.com/xml/connectiq">
-    <iq:application id="6f3b1c0a9d5e4b7f8a2c41d07e93b6a5" type="watch-app" name="@Strings.AppName" entry="HeadlandApp" launcherIcon="@Drawables.LauncherIcon" minApiLevel="3.3.0" version="2.2.0">
+    <iq:application id="6f3b1c0a9d5e4b7f8a2c41d07e93b6a5" type="watch-app" name="@Strings.AppName" entry="HeadlandApp" launcherIcon="@Drawables.LauncherIcon" minApiLevel="3.3.0" version="2.2.1">
         <iq:products>
             <iq:product id="fenix847mm"/>
         </iq:products>
@@ -407,6 +407,7 @@ class Guide {
     function close() {
         over = true;
         if (mPulse != null) { mPulse.stop(); mPulse = null; }
+        if (gSky != null) { gSky.wake(); }
     }
 
     // Without satellites nobody calls this app, so every few seconds the page is drawn anyway. One short buzz says that they are gone.
@@ -420,6 +421,7 @@ class Guide {
             mDumbAt = now;
             buzz(false, :silent);
         }
+        if (gSky != null) { gSky.tend(); }
         mBeat++;
         if (mBeat % 4 == 0) { evening(); }
         WatchUi.requestUpdate();
@@ -504,8 +506,9 @@ class Guide {
     }
 
     function fix(info) {
-        if (info == null || info.position == null || info.accuracy < Position.QUALITY_POOR) { return; }
-        var p = info.position.toDegrees();
+        if (info == null || info.accuracy == null || info.accuracy < Position.QUALITY_POOR) { return; }
+        var p = degreesOf(info.position);
+        if (p == null) { return; }
         var a = Activity.getActivityInfo();
         if (a != null && a.altitude != null) { height = a.altitude; } else if (info.altitude != null) { height = info.altitude; }
         move(p[0], p[1], info.heading, info.speed, info.accuracy >= Position.QUALITY_GOOD ? 6 : (info.accuracy >= Position.QUALITY_USABLE ? 15 : 40), System.getTimer());
@@ -732,6 +735,7 @@ var gSignal = null;    // the distress signal
 var gVoice = null;     // speaks, on watches that can
 var gMap = null;       // the live map while it is on the screen
 var gHere = null;      // last place the satellites gave us, [lat, lon]
+var gSky = null;       // the satellites themselves
 
 class HeadlandApp extends Application.AppBase {
     function initialize() { AppBase.initialize(); }
@@ -749,14 +753,23 @@ class HeadlandApp extends Application.AppBase {
     }
 
     function onStop(state) {
-        Position.enableLocationEvents(Position.LOCATION_DISABLE, method(:onPosition));
+        if (gSky != null) { gSky.off(); }
         if (gSignal != null) { gSignal.stop(); }
         if (gVoice != null) { gVoice.hush(); }
         if (gRec != null) { gRec.finish(true); }
+        if (gHere != null) { Application.Storage.setValue("here", gHere); }
     }
 
     function onPosition(info) {
-        if (info != null && info.position != null && info.accuracy >= Position.QUALITY_POOR) { gHere = info.position.toDegrees(); }
+        if (info != null && info.accuracy != null && info.accuracy >= Position.QUALITY_POOR) {
+            var d = degreesOf(info.position);
+            if (d != null) {
+                gSky.seen();
+                if (gHere == null) { Application.Storage.setValue("here", d); }      // for the next time indoors
+                gHere = d;
+                if (gNear != null) { gNear.arrived(); }
+            }
+        }
         if (gGuide != null && !gGuide.over) {
             gGuide.fix(info);
             if (gMap != null) { gMap.follow(); }
@@ -764,23 +777,9 @@ class HeadlandApp extends Application.AppBase {
         WatchUi.requestUpdate();
     }
 
-    // all satellites the watch can use, chosen by the watch itself where it knows how to
-    function listen() {
-        var o = {:acquisitionType => Position.LOCATION_CONTINUOUS};
-        if (Position has :hasConfigurationSupport) {
-            if ((Position has :CONFIGURATION_SAT_IQ) && Position.hasConfigurationSupport(Position.CONFIGURATION_SAT_IQ)) { o.put(:configuration, Position.CONFIGURATION_SAT_IQ); }
-            else if ((Position has :CONFIGURATION_GPS_GLONASS_GALILEO_BEIDOU_L1_L5) && Position.hasConfigurationSupport(Position.CONFIGURATION_GPS_GLONASS_GALILEO_BEIDOU_L1_L5)) { o.put(:configuration, Position.CONFIGURATION_GPS_GLONASS_GALILEO_BEIDOU_L1_L5); }
-            else if ((Position has :CONFIGURATION_GPS_GLONASS_GALILEO_BEIDOU_L1) && Position.hasConfigurationSupport(Position.CONFIGURATION_GPS_GLONASS_GALILEO_BEIDOU_L1)) { o.put(:configuration, Position.CONFIGURATION_GPS_GLONASS_GALILEO_BEIDOU_L1); }
-        }
-        try {
-            Position.enableLocationEvents(o.hasKey(:configuration) ? o : Position.LOCATION_CONTINUOUS, method(:onPosition));
-        } catch (e) {
-            Position.enableLocationEvents(Position.LOCATION_CONTINUOUS, method(:onPosition));
-        }
-    }
-
     function getInitialView() {
-        listen();
+        gSky = new Sky(method(:onPosition));
+        gSky.on();
         return [new StartPage(), new WatchUi.BehaviorDelegate()];
     }
 }
@@ -1005,7 +1004,6 @@ function polyline(color, width, mid) {
 `},"source/Menus.mc":{t:`// Choosing a tour: near you, or by continent, region, tour and day.
 import Toybox.Application;
 import Toybox.Lang;
-import Toybox.Math;
 import Toybox.WatchUi;
 
 function hoursText(min) {
@@ -1067,38 +1065,6 @@ function areaMenu(index, k) {
     return [menu, new TourDelegate()];
 }
 
-// the twelve nearest starts. near = flat list: lat and lon in 1/1000 degree, region, row
-function nearMenu(index) {
-    var menu = new WatchUi.Menu2({:title => "Near me"});
-    if (gHere == null) {
-        menu.addItem(new WatchUi.MenuItem("No position yet", "Try again outside", :none, {}));
-        return [menu, new NearDelegate(index)];
-    }
-    var d = WatchUi.loadResource(Rez.JsonData.near);
-    var kx = Math.cos(Math.toRadians(gHere[0])) * 111.2;
-    var best = [];      // [km, region, row], sorted
-    for (var i = 0; i < d.size(); i += 4) {
-        var y = (d[i] / 1000.0 - gHere[0]) * 111.2;
-        var x = d[i + 1] / 1000.0 - gHere[1];
-        if (x > 180) { x -= 360; } else if (x < -180) { x += 360; }
-        x = x * kx;
-        var q = Math.sqrt(x * x + y * y);
-        if (best.size() == 12 && q >= best[11][0]) { continue; }
-        var j = best.size();
-        if (j < 12) { best.add(null); } else { j = 11; }
-        while (j > 0 && best[j - 1][0] > q) { best[j] = best[j - 1]; j--; }
-        best[j] = [q, d[i + 2], d[i + 3]];
-    }
-    var seen = {};
-    for (var i = 0; i < best.size(); i++) {
-        var a = best[i][1];
-        if (!seen.hasKey(a)) { seen.put(a, WatchUi.loadResource(areaId(a))); }
-        var e = seen[a][best[i][2]];
-        menu.addItem(tourItem(e, best[i][0].format(best[i][0] < 10 ? "%.1f" : "%.0f") + " km away"));
-    }
-    return [menu, new TourDelegate()];
-}
-
 class StartDelegate extends WatchUi.Menu2InputDelegate {
     var mIndex;
 
@@ -1121,7 +1087,8 @@ class StartDelegate extends WatchUi.Menu2InputDelegate {
         } else if (id.equals("mine")) {
             m = routeMenu();
         } else if (id.equals("near")) {
-            m = nearMenu(mIndex);
+            openNear();
+            return;
         } else {
             var menu = new WatchUi.Menu2({:title => id});
             for (var i = 0; i < mIndex.size(); i++) {
@@ -1130,16 +1097,6 @@ class StartDelegate extends WatchUi.Menu2InputDelegate {
             m = [menu, new StartDelegate(mIndex)];
         }
         WatchUi.pushView(m[0], m[1], WatchUi.SLIDE_LEFT);
-    }
-}
-
-class NearDelegate extends WatchUi.Menu2InputDelegate {
-    var mIndex;
-    function initialize(index) { Menu2InputDelegate.initialize(); mIndex = index; }
-    function onSelect(item) {
-        if (gHere == null) { return; }
-        var m = nearMenu(mIndex);
-        WatchUi.switchToView(m[0], m[1], WatchUi.SLIDE_IMMEDIATE);
     }
 }
 
@@ -1179,6 +1136,163 @@ function startDay(d, at, back, home) {
 class LoadDelegate extends WatchUi.BehaviorDelegate {
     function initialize() { BehaviorDelegate.initialize(); }
     function onBack() { return true; }
+}
+`},"source/Near.mc":{t:`// "Near me": the nearest starts. Satellites are not needed for it: indoors the list is for the last place the watch knows of.
+import Toybox.Activity;
+import Toybox.Application;
+import Toybox.Graphics;
+import Toybox.Lang;
+import Toybox.Math;
+import Toybox.Position;
+import Toybox.Timer;
+import Toybox.Weather;
+import Toybox.WatchUi;
+
+var gNear = null;      // the list on the screen: it wants to know when the satellites answer
+
+// degrees, or null when there is nothing in it: a watch without a position names a place beyond the pole
+function degreesOf(place) {
+    if (place == null) { return null; }
+    var d = place.toDegrees();
+    return d[0] > 89 || d[0] < -89 || d[0] == 0 && d[1] == 0 ? null : d;
+}
+
+// Where we are, or probably are: [latitude, longitude, true when the satellites say so], or null when nobody knows.
+// Good enough for a list of tours, never for the way.
+function whereabouts() {
+    if (gHere != null) { return [gHere[0], gHere[1], true]; }
+    var d = null;
+    try {
+        // the last place the watch had, in an activity or any other app
+        var p = Position.getInfo();
+        if (p != null && p.accuracy != null && p.accuracy >= Position.QUALITY_LAST_KNOWN) { d = degreesOf(p.position); }
+        if (d == null) {
+            var a = Activity.getActivityInfo();
+            if (a != null) { d = degreesOf(a.currentLocation); }
+        }
+        // the place the weather of the watch is for: it comes from the phone
+        if (d == null && (Weather has :getCurrentConditions)) {
+            var w = Weather.getCurrentConditions();
+            if (w != null) { d = degreesOf(w.observationLocationPosition); }
+        }
+    } catch (e) {
+        d = null;
+    }
+    if (d == null) { d = Application.Storage.getValue("here"); }      // where this app last saw satellites
+    return d == null ? null : [d[0], d[1], false];
+}
+
+// the twelve nearest starts as rows of a menu. at: see whereabouts(). near = flat list: lat and lon in 1/1000 degree, region, row
+function nearItems(at) {
+    var d = WatchUi.loadResource(Rez.JsonData.near);
+    var kx = Math.cos(Math.toRadians(at[0])) * 111.2;
+    var best = [];      // [km, region, row], sorted
+    for (var i = 0; i < d.size(); i += 4) {
+        var y = (d[i] / 1000.0 - at[0]) * 111.2;
+        var x = d[i + 1] / 1000.0 - at[1];
+        if (x > 180) { x -= 360; } else if (x < -180) { x += 360; }
+        x = x * kx;
+        var q = Math.sqrt(x * x + y * y);
+        if (best.size() == 12 && q >= best[11][0]) { continue; }
+        var j = best.size();
+        if (j < 12) { best.add(null); } else { j = 11; }
+        while (j > 0 && best[j - 1][0] > q) { best[j] = best[j - 1]; j--; }
+        best[j] = [q, d[i + 2], d[i + 3]];
+    }
+    var seen = {};
+    var out = [];
+    for (var i = 0; i < best.size(); i++) {
+        var a = best[i][1];
+        if (!seen.hasKey(a)) { seen.put(a, WatchUi.loadResource(areaId(a))); }
+        out.add(tourItem(seen[a][best[i][2]], awayText(best[i][0], at[2])));
+    }
+    return out;
+}
+
+// "6.1 km away", or "about 6 km away" as long as the place is not sure
+function awayText(km, sure) {
+    if (sure) { return km.format(km < 10 ? "%.1f" : "%.0f") + " km away"; }
+    return km < 1 ? "very close" : "about " + km.format("%.0f") + " km away";
+}
+
+function openNear() {
+    var at = whereabouts();
+    if (at == null) {
+        WatchUi.pushView(new NearWait(), new WatchUi.BehaviorDelegate(), WatchUi.SLIDE_LEFT);
+    } else {
+        gNear = new NearDelegate(at);
+        WatchUi.pushView(gNear.mMenu, gNear, WatchUi.SLIDE_LEFT);
+    }
+}
+
+// nobody knows yet where we are: the page waits for the satellites, then the list opens by itself
+class NearWait extends WatchUi.View {
+    private var mTimer = null;
+    private var mBeat = 0;
+
+    function initialize() { View.initialize(); }
+
+    function onShow() {
+        mTimer = new Timer.Timer();
+        mTimer.start(method(:beat), 600, true);
+    }
+
+    function onHide() {
+        if (mTimer != null) { mTimer.stop(); mTimer = null; }
+        gSky.wake();
+    }
+
+    function beat() {
+        gSky.tend();
+        mBeat++;
+        var at = whereabouts();
+        if (at == null) { WatchUi.requestUpdate(); return; }
+        onHide();
+        gNear = new NearDelegate(at);
+        WatchUi.switchToView(gNear.mMenu, gNear, WatchUi.SLIDE_IMMEDIATE);
+    }
+
+    function onUpdate(dc) {
+        var w = dc.getWidth();
+        var h = dc.getHeight();
+        blank(dc);
+        dc.setColor(GREY, Graphics.COLOR_TRANSPARENT);
+        drawFit(dc, h * 0.2, Graphics.FONT_XTINY, "Near me");
+        for (var i = 0; i < 3; i++) {
+            dc.setColor(mBeat % 3 == i ? YELLOW : DARK, Graphics.COLOR_TRANSPARENT);
+            dc.fillCircle(w * (0.42 + i * 0.08), h * 0.35, w * 0.018);
+        }
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        drawFit(dc, h * 0.47, Graphics.FONT_TINY, "Looking for satellites");
+        dc.setColor(GREY, Graphics.COLOR_TRANSPARENT);
+        drawFit(dc, h * 0.61, Graphics.FONT_XTINY, "Outside it takes a minute.");
+        drawFit(dc, h * 0.69, Graphics.FONT_XTINY, "The list opens by itself.");
+    }
+}
+
+class NearDelegate extends WatchUi.Menu2InputDelegate {
+    var mMenu;
+    private var mSure;
+
+    function initialize(at) {
+        Menu2InputDelegate.initialize();
+        mSure = at[2];
+        mMenu = new WatchUi.Menu2({:title => "Near me"});
+        var l = nearItems(at);
+        for (var i = 0; i < l.size(); i++) { mMenu.addItem(l[i]); }
+    }
+
+    // the satellites have answered: the rows change where they stand, so nobody loses the place in the list
+    function arrived() {
+        if (mSure) { return; }
+        mSure = true;
+        var l = nearItems(whereabouts());
+        for (var i = 0; i < l.size(); i++) { mMenu.updateItem(l[i], i); }
+        WatchUi.requestUpdate();
+    }
+
+    function onSelect(item) { openTour(item.getId()); }
+    function onBack() { gNear = null; WatchUi.popView(WatchUi.SLIDE_RIGHT); }
 }
 `},"source/Pages.mc":{t:`// The pages. Before the walk: route, profile, summits, help. On the walk: map, figures, summits, your walk, profile, help.
 // Up and down change the page, START starts and pauses, BACK ends.
@@ -2163,6 +2277,69 @@ class Signal {
             }
             if (v && (Attention has :backlight)) { Attention.backlight(true); }
         } catch (e) { lit = v; }
+    }
+}
+`},"source/Sky.mc":{t:`// The satellites. Now and then a watch switches them on for an app and no place ever comes, until they are switched off and on again.
+// So that is what happens here after two minutes without a place, then less and less often: indoors it would not help anyway.
+import Toybox.Lang;
+import Toybox.Position;
+import Toybox.System;
+
+class Sky {
+    private var mBack;              // the method that gets the places
+    private var mSince = 0;         // the last place, or when they were switched on
+    private var mOff = null;        // when they were switched off, to be switched on again
+    private var mTry = 0;
+
+    const WAIT = 120000;            // milliseconds without a place, twice as long after every try
+    const BREAK = 2000;             // off and on at once upsets some watches
+
+    function initialize(back) { mBack = back; }
+
+    function on() {
+        mOff = null;
+        mSince = System.getTimer();
+        var c = mTry % 2 == 0 ? best() : null;      // every second try leaves the choice to the watch
+        try {
+            Position.enableLocationEvents(c == null ? Position.LOCATION_CONTINUOUS : {:acquisitionType => Position.LOCATION_CONTINUOUS, :configuration => c}, mBack);
+        } catch (e) {
+            Position.enableLocationEvents(Position.LOCATION_CONTINUOUS, mBack);
+        }
+    }
+
+    function off() { Position.enableLocationEvents(Position.LOCATION_DISABLE, mBack); }
+
+    // all satellites the watch can use, picked by the watch itself where it knows how to
+    private function best() {
+        if (!(Position has :hasConfigurationSupport)) { return null; }
+        if ((Position has :CONFIGURATION_SAT_IQ) && Position.hasConfigurationSupport(Position.CONFIGURATION_SAT_IQ)) { return Position.CONFIGURATION_SAT_IQ; }
+        if ((Position has :CONFIGURATION_GPS_GLONASS_GALILEO_BEIDOU_L1_L5) && Position.hasConfigurationSupport(Position.CONFIGURATION_GPS_GLONASS_GALILEO_BEIDOU_L1_L5)) { return Position.CONFIGURATION_GPS_GLONASS_GALILEO_BEIDOU_L1_L5; }
+        if ((Position has :CONFIGURATION_GPS_GLONASS_GALILEO_BEIDOU_L1) && Position.hasConfigurationSupport(Position.CONFIGURATION_GPS_GLONASS_GALILEO_BEIDOU_L1)) { return Position.CONFIGURATION_GPS_GLONASS_GALILEO_BEIDOU_L1; }
+        return null;
+    }
+
+    // a place has come
+    function seen() {
+        mSince = System.getTimer();
+        mTry = 0;
+    }
+
+    // asked every few seconds by whoever waits for a place
+    function tend() {
+        var now = System.getTimer();
+        if (mOff != null) {
+            if (now - mOff >= BREAK) { on(); }
+            return;
+        }
+        if (now - mSince < WAIT * (1 << (mTry > 4 ? 4 : mTry))) { return; }
+        mTry++;
+        mOff = now;
+        off();
+    }
+
+    // nobody will ask any more: do not leave them off
+    function wake() {
+        if (mOff != null) { on(); }
     }
 }
 `},"source/Summits.mc":{t:`// Which mountain is that? Hold the watch flat and point its top at a summit: name, height and distance.
